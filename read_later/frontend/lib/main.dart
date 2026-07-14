@@ -1,7 +1,9 @@
+import 'dart:async'; // for TimeoutException
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   runApp(const ReadLaterApp());
@@ -45,63 +47,145 @@ class Article {
       title: json['title'] as String,
       url: json['url'] as String,
       summary: json['summary'] as String,
-      // The backend field is `scrapedSuccessfully`; default to false if
-      // it's ever missing, favoring the "safe"/pessimistic assumption.
       scrapedSuccessfully: json['scrapedSuccessfully'] as bool? ?? false,
     );
   }
+
+  Map<String, dynamic> toJson() => {
+        'title': title,
+        'url': url,
+        'summary': summary,
+        'scrapedSuccessfully': scrapedSuccessfully,
+      };
 }
 
 // -----------------------------------------------------------------------------
-// STATE MANAGEMENT — ChangeNotifier
+// STATE MANAGEMENT — ChangeNotifier, backed by local persistence
 // -----------------------------------------------------------------------------
 class ArticleStore extends ChangeNotifier {
   // Use 10.0.2.2 for Android emulator, or your machine's LAN IP for a
   // physical device. For iOS simulator / desktop, 'localhost' works fine.
   static const String _baseUrl = 'http://10.0.2.2:8081';
+  static const String _storageKey = 'saved_articles_v1';
+  static const Duration _requestTimeout = Duration(seconds: 12);
 
   final List<Article> articles = [];
   bool isLoading = false;
+  bool isRestoring = true; // true while loading persisted articles on launch
   String? errorMessage;
 
-  // async/await: Dart's syntax for writing asynchronous code that reads like
-  // synchronous code. `Future<void>` signals this function completes with
-  // no return value, at some point in the future.
+  ArticleStore() {
+    _restore();
+  }
+
+  // Loads previously-saved articles from local storage on app startup, so
+  // the list isn't empty every time the app is relaunched. SharedPreferences
+  // is a thin wrapper over platform-native key-value storage (NSUserDefaults
+  // on iOS, SharedPreferences on Android) — fine for a modest JSON blob like
+  // this list; a real production app with a large dataset would reach for
+  // sqflite/drift instead.
+  Future<void> _restore() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_storageKey);
+      if (raw != null) {
+        final List<dynamic> decoded = jsonDecode(raw);
+        articles.addAll(decoded.map((e) => Article.fromJson(e as Map<String, dynamic>)));
+      }
+    } catch (_) {
+      // If stored data is ever corrupt (e.g. from a future schema change),
+      // fail open with an empty list rather than crashing app startup.
+    } finally {
+      isRestoring = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _persist() async {
+    final prefs = await SharedPreferences.getInstance();
+    final encoded = jsonEncode(articles.map((a) => a.toJson()).toList());
+    await prefs.setString(_storageKey, encoded);
+  }
+
+  // Validates the URL client-side before ever hitting the network — catches
+  // typos and obviously-malformed input immediately instead of waiting on a
+  // round trip just to get a 400 back.
+  String? _validateUrl(String input) {
+    final trimmed = input.trim();
+    if (trimmed.isEmpty) return 'Please enter a URL.';
+
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !uri.hasScheme || !uri.hasAuthority) {
+      return 'Enter a full URL, e.g. https://example.com/article';
+    }
+    if (uri.scheme != 'http' && uri.scheme != 'https') {
+      return 'URL must start with http:// or https://';
+    }
+    return null; // valid
+  }
+
   Future<void> submitUrl(String url) async {
-    if (url.trim().isEmpty) return;
+    final validationError = _validateUrl(url);
+    if (validationError != null) {
+      errorMessage = validationError;
+      notifyListeners();
+      return;
+    }
 
     isLoading = true;
     errorMessage = null;
-    notifyListeners(); // rebuild UI immediately to show the loading spinner
+    notifyListeners();
 
     try {
-      final response = await http.post(
-        Uri.parse('$_baseUrl/summarize'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'url': url.trim()}),
-      );
+      final response = await http
+          .post(
+            Uri.parse('$_baseUrl/summarize'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'url': url.trim()}),
+          )
+          // .timeout() races the request against a duration; if the server
+          // never responds (hung connection, backend not running, etc.) we
+          // fail cleanly instead of leaving the spinner stuck forever.
+          .timeout(_requestTimeout);
 
       if (response.statusCode == 200) {
         final Map<String, dynamic> decoded = jsonDecode(response.body);
         final article = Article.fromJson(decoded);
-        // Insert newest articles at the top of the list.
         articles.insert(0, article);
+        await _persist();
       } else {
-        errorMessage = 'Server returned ${response.statusCode}';
+        // The backend returns {"error": "..."} on 4xx/5xx — surface that
+        // message directly when present, since it's usually more specific
+        // than a bare status code (e.g. "url must include a host").
+        String message = 'Server returned ${response.statusCode}';
+        try {
+          final decoded = jsonDecode(response.body);
+          if (decoded is Map && decoded['error'] is String) {
+            message = decoded['error'] as String;
+          }
+        } catch (_) {
+          // response body wasn't JSON — keep the generic message
+        }
+        errorMessage = message;
       }
+    } on TimeoutException {
+      errorMessage = 'The server took too long to respond. Is it running?';
     } catch (e) {
-      // Covers network failures (server not running, no internet, DNS, etc).
       errorMessage = 'Failed to reach server: $e';
     } finally {
-      // finally guarantees isLoading is always reset, even if an exception
-      // was thrown above — preventing the spinner from getting "stuck".
       isLoading = false;
       notifyListeners();
     }
   }
 
-  void removeArticle(Article article) {
+  Future<void> removeArticle(Article article) async {
     articles.remove(article);
+    notifyListeners();
+    await _persist();
+  }
+
+  void dismissError() {
+    errorMessage = null;
     notifyListeners();
   }
 }
@@ -122,7 +206,7 @@ class _ArticleListScreenState extends State<ArticleListScreen> {
 
   @override
   void dispose() {
-    _urlController.dispose(); // always dispose controllers to avoid leaks
+    _urlController.dispose();
     _store.dispose();
     super.dispose();
   }
@@ -131,8 +215,12 @@ class _ArticleListScreenState extends State<ArticleListScreen> {
     final url = _urlController.text;
     if (url.isEmpty) return;
     await _store.submitUrl(url);
-    _urlController.clear();
-    FocusScope.of(context).unfocus(); // dismiss the keyboard after submit
+    // Only clear the field on success (no error) — if validation/server
+    // failed, keep the text so the person can fix it instead of retyping.
+    if (_store.errorMessage == null) {
+      _urlController.clear();
+    }
+    if (mounted) FocusScope.of(context).unfocus();
   }
 
   @override
@@ -143,13 +231,13 @@ class _ArticleListScreenState extends State<ArticleListScreen> {
         child: Column(
           children: [
             _buildInputBar(),
-            // ListenableBuilder scopes rebuilds to just this subtree
-            // whenever _store.notifyListeners() fires — the rest of the
-            // screen (like the AppBar) never rebuilds unnecessarily.
             Expanded(
               child: ListenableBuilder(
                 listenable: _store,
                 builder: (context, _) {
+                  if (_store.isRestoring) {
+                    return const Center(child: CircularProgressIndicator());
+                  }
                   if (_store.errorMessage != null) {
                     return _buildErrorState(_store.errorMessage!);
                   }
@@ -188,8 +276,6 @@ class _ArticleListScreenState extends State<ArticleListScreen> {
             ),
           ),
           const SizedBox(width: 12),
-          // ListenableBuilder here disables the button and swaps in a
-          // spinner while a request is in flight, driven purely by state.
           ListenableBuilder(
             listenable: _store,
             builder: (context, _) {
@@ -263,10 +349,7 @@ class _ArticleListScreenState extends State<ArticleListScreen> {
             Text(message, textAlign: TextAlign.center),
             const SizedBox(height: 12),
             OutlinedButton(
-              onPressed: () {
-                _store.errorMessage = null;
-                _store.notifyListeners();
-              },
+              onPressed: _store.dismissError,
               child: const Text('Dismiss'),
             ),
           ],
@@ -287,7 +370,6 @@ class _ArticleCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // Dismissible lets users swipe-to-delete, a common mobile-native pattern.
     return Dismissible(
       key: ValueKey(article.url + article.title),
       direction: DismissDirection.endToStart,

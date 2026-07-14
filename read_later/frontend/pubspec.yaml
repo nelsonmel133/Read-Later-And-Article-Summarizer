@@ -11,6 +11,10 @@ dependencies:
     sdk: flutter
   # http: the standard, lightweight package for REST calls (GET/POST/etc.)
   http: ^1.2.1
+  # shared_preferences: simple local key-value storage, used here to persist
+  # the saved-articles list across app restarts (an in-memory-only list
+  # would otherwise vanish every time the app is killed).
+  shared_preferences: ^2.2.3
   cupertino_icons: ^1.0.6
 
 dev_dependencies:

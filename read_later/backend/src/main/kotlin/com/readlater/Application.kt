@@ -16,28 +16,28 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import org.slf4j.LoggerFactory
 import org.slf4j.event.Level
+import java.net.URI
+import java.net.URISyntaxException
+
+private val logger = LoggerFactory.getLogger("ReadLaterServer")
 
 // -----------------------------------------------------------------------------
 // DATA MODELS
 // -----------------------------------------------------------------------------
 
-// Incoming request body: { "url": "https://example.com/article" }
 @Serializable
 data class SummarizeRequest(val url: String)
 
-// Outgoing response body sent back to Flutter.
 @Serializable
 data class ArticleSummary(
     val title: String,
     val url: String,
     val summary: String,
-    // "success" tells the client whether we scraped real content or
-    // fell back to a mocked summary (e.g., site blocked scraping).
     val scrapedSuccessfully: Boolean
 )
 
-// A simple error payload for StatusPages to return on failure.
 @Serializable
 data class ErrorResponse(val error: String)
 
@@ -59,7 +59,7 @@ fun Application.module() {
     }
 
     install(CORS) {
-        anyHost()
+        anyHost() // local-dev only: fine because nothing here is deployed publicly
         allowHeader(io.ktor.http.HttpHeaders.ContentType)
         allowMethod(io.ktor.http.HttpMethod.Post)
         allowMethod(io.ktor.http.HttpMethod.Get)
@@ -67,6 +67,7 @@ fun Application.module() {
 
     install(StatusPages) {
         exception<Throwable> { call, cause ->
+            logger.error("Unhandled exception on ${call.request.uri}", cause)
             call.respond(
                 io.ktor.http.HttpStatusCode.InternalServerError,
                 ErrorResponse(error = cause.message ?: "Unknown server error")
@@ -81,32 +82,25 @@ fun Application.module() {
             call.respondText("Read-Later backend running. POST JSON {\"url\": \"...\"} to /summarize")
         }
 
-        // ---------------------------------------------------------------
-        // POST /summarize
-        // ---------------------------------------------------------------
-        post("/summarize") {
-            // call.receive<T>() uses the installed ContentNegotiation plugin
-            // to deserialize the request body into our SummarizeRequest type.
-            // This is a suspend function — it doesn't block a thread while
-            // reading the request body off the network.
-            val request = call.receive<SummarizeRequest>()
+        get("/health") {
+            call.respondText("OK")
+        }
 
-            if (request.url.isBlank()) {
-                call.respond(
-                    io.ktor.http.HttpStatusCode.BadRequest,
-                    ErrorResponse(error = "url must not be blank")
-                )
-                return@post // early return from the route handler lambda
+        post("/summarize") {
+            val request = call.receive<SummarizeRequest>()
+            val trimmedUrl = request.url.trim()
+
+            // Validate BEFORE doing any network I/O. This turns "garbage in"
+            // into a clean, fast 400 response instead of a confusing 500
+            // several seconds later once Jsoup gives up trying to connect.
+            val validationError = validateUrl(trimmedUrl)
+            if (validationError != null) {
+                call.respond(io.ktor.http.HttpStatusCode.BadRequest, ErrorResponse(error = validationError))
+                return@post
             }
 
-            // Jsoup's network call is BLOCKING I/O. We must not run blocking
-            // code directly on Ktor's event-loop dispatcher, or we'd stall
-            // other requests. withContext(Dispatchers.IO) moves this work to
-            // a thread pool designed for blocking calls, then suspends until
-            // it completes — the coroutine equivalent of Dart's
-            // `await compute(...)` for offloading blocking work.
             val summary = withContext(Dispatchers.IO) {
-                summarizer.summarizeUrl(request.url)
+                summarizer.summarizeUrl(trimmedUrl)
             }
 
             call.respond(summary)
@@ -114,22 +108,46 @@ fun Application.module() {
     }
 }
 
+// Validates that a submitted URL is well-formed and uses http/https before
+// we ever hand it to Jsoup. Returns a human-readable error message, or null
+// if the URL is acceptable.
+private fun validateUrl(url: String): String? {
+    if (url.isBlank()) return "url must not be blank"
+    if (url.length > 2048) return "url is too long"
+
+    val parsed = try {
+        URI(url)
+    } catch (e: URISyntaxException) {
+        return "url is not a valid URI"
+    }
+
+    val scheme = parsed.scheme?.lowercase()
+    if (scheme != "http" && scheme != "https") {
+        return "url must start with http:// or https://"
+    }
+    if (parsed.host.isNullOrBlank()) {
+        return "url must include a host (e.g. https://example.com/article)"
+    }
+    return null
+}
+
 // -----------------------------------------------------------------------------
 // SUMMARIZER SERVICE
 // -----------------------------------------------------------------------------
 class SummarizerService {
 
-    // Extracts and summarizes text from an article URL. Guaranteed to
-    // return SOME summary (real or mocked) so the backend "runs entirely
-    // out-of-the-box" even for pages that block scraping.
     fun summarizeUrl(url: String): ArticleSummary {
         return runCatching {
             val doc: Document = Jsoup.connect(url)
                 .userAgent("Mozilla/5.0 (compatible; ReadLaterBot/1.0)")
                 .timeout(8000) // milliseconds
+                // Cap the response body Jsoup will read (2 MB). Without this,
+                // a huge or misbehaving page could tie up an IO thread and a
+                // large chunk of memory for an unbounded amount of time.
+                .maxBodySize(2 * 1024 * 1024)
                 .get()
 
-            val title = doc.title().ifBlank { "Untitled Article" }
+            val title = extractTitle(doc)
 
             // Prefer <p> tags nested inside an <article> element (semantic
             // HTML); fall back to ALL <p> tags on the page if no <article>
@@ -141,8 +159,6 @@ class SummarizerService {
                 .trim()
 
             if (bodyText.isBlank()) {
-                // No usable text found — treat as a scrape failure and fall
-                // through to the mocked branch below via an exception.
                 error("No paragraph text found")
             }
 
@@ -155,9 +171,11 @@ class SummarizerService {
                 scrapedSuccessfully = true
             )
         }.getOrElse { throwable ->
-            // Fallback: scraping failed (network error, blocked, no content).
-            // We still return a well-formed, useful response instead of a 500,
-            // so the Flutter UI always has something sensible to display.
+            logger.warn("Scrape failed for $url: ${throwable.message}")
+            // Fallback: scraping failed (network error, blocked, no content,
+            // timeout). We still return a well-formed, useful response
+            // instead of a 500, so the Flutter UI always has something
+            // sensible to display.
             ArticleSummary(
                 title = deriveTitleFromUrl(url),
                 url = url,
@@ -169,13 +187,23 @@ class SummarizerService {
         }
     }
 
+    // Prefers the Open Graph title (og:title), which news/blog sites set
+    // deliberately for link previews and is usually cleaner than the raw
+    // <title> tag (which often has " | Site Name" suffixes etc). Falls back
+    // to <title>, then a generic placeholder.
+    private fun extractTitle(doc: Document): String {
+        val ogTitle = doc.select("meta[property=og:title]").firstOrNull()?.attr("content")
+        if (!ogTitle.isNullOrBlank()) return ogTitle.trim()
+
+        val docTitle = doc.title()
+        if (docTitle.isNotBlank()) return docTitle.trim()
+
+        return "Untitled Article"
+    }
+
     // A lightweight extractive summarization heuristic: split the body text
     // into sentences using punctuation boundaries, then take the first N.
-    // This avoids needing an external ML/AI summarization API so the demo
-    // works entirely offline/self-contained.
     private fun heuristicSummary(text: String, maxSentences: Int): String {
-        // Regex splits on '.', '!', or '?' followed by whitespace — a naive
-        // but effective sentence boundary detector for well-formed prose.
         val sentences = text.split(Regex("(?<=[.!?])\\s+"))
             .map { it.trim() }
             .filter { it.length > 20 } // discard short fragments/noise (e.g. nav labels)
@@ -189,7 +217,7 @@ class SummarizerService {
 
     private fun deriveTitleFromUrl(url: String): String {
         return runCatching {
-            val host = java.net.URI(url).host ?: url
+            val host = URI(url).host ?: url
             host.removePrefix("www.")
         }.getOrDefault(url)
     }
